@@ -1,0 +1,241 @@
+# Deployment
+
+Split across two hosts, both live:
+
+- **Frontend** — [GitHub Pages](https://sidharthjoly.github.io/FPLQuant/),
+  deploys via `.github/workflows/pages.yml` on every push touching `frontend/`.
+- **Backend** (FastAPI + Redis) — an Oracle Cloud "Always Free" VM, fronted
+  by Caddy at `https://fplquant.duckdns.org` for automatic, permanently-free
+  HTTPS (DuckDNS + Let's Encrypt — no purchased domain, no expiring credit).
+  Redeploys via `.github/workflows/deploy.yml` (manually triggered).
+
+```
+Browser (GitHub Pages, HTTPS)
+        │
+        ▼
+https://fplquant.duckdns.org   ── DuckDNS: free, permanent subdomain
+        │
+        ▼
+Caddy (:80/:443 on the VM)     ── automatic Let's Encrypt cert, auto-renewing
+        │
+        ▼
+FastAPI (localhost:8000, in Docker)
+```
+
+This uses Oracle's Always Free tier (DigitalOcean's GitHub Student Pack
+offer expired before it was redeemed) and DuckDNS + Caddy rather than a
+purchased domain, since it's genuinely free with no renewal hassle and
+Let's Encrypt certs are free and auto-renewing indefinitely.
+
+The rest of this page is both a record of the current setup and a runbook
+for recreating it (e.g. if the VM is ever lost and needs rebuilding from
+scratch).
+
+## 1. Create the VM
+
+1. Sign up at [cloud.oracle.com](https://cloud.oracle.com) (needs a card for
+   identity verification; the Always Free resources below don't charge it).
+2. Create a compute instance:
+   - **Shape:** `VM.Standard.A1.Flex` (Ampere/ARM) is the most generous
+     Always Free shape, but ARM capacity can be unavailable in some regions
+     — `VM.Standard.E2.1.Micro` (AMD, x86_64, 1/8 OCPU, 1GB RAM) is the
+     reliable fallback and is what's actually running today. The Dockerfile
+     builds fine on either architecture.
+   - **Image:** Ubuntu (latest LTS).
+   - **Networking:** create a new VCN + public subnet (the instance-creation
+     wizard's default), with **"Automatically assign public IPv4 address"
+     enabled** — it can silently end up unchecked, worth double-checking
+     before creating. If the instance ends up with no public IP anyway, add
+     an **ephemeral** public IP afterward via the VNIC's IP Addresses page.
+   - **SSH keys:** paste an existing public key (`cat ~/.ssh/id_ed25519.pub`)
+     rather than leaving "No SSH keys" selected — easy to miss and there's
+     no good way to add one after the fact.
+3. **Open the firewall — in two separate places, both required:**
+   - **Cloud-level:** the subnet's Security List *and* any Network Security
+     Group attached to the VNIC (Oracle's "Connect public subnet to
+     internet" quick action creates one, e.g. `ig-quick-action-NSG`) each
+     need ingress rules for TCP 22, 80, and 443 from `0.0.0.0/0`. Both
+     layers enforce independently — traffic needs to clear both.
+   - **OS-level:** Ubuntu images on OCI also ship with their own `iptables`
+     rules that block anything not explicitly allowed, *independently of
+     the cloud console rules above* — this trips up nearly everyone on OCI
+     specifically. Check with `sudo iptables -L INPUT -n --line-numbers`;
+     if there's a catch-all `REJECT` rule, insert ACCEPT rules for 80/443
+     *before* it (`sudo iptables -I INPUT <n> -p tcp --dport 80 -j ACCEPT`,
+     same for 443), then `sudo netfilter-persistent save` to persist it
+     across reboots.
+
+## 2. First-time server setup
+
+SSH in and install Docker:
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER
+# log out and back in for the group change to apply
+```
+
+Clone the repo and start the stack:
+
+```bash
+git clone https://github.com/SidharthJoly/FPLQuant.git
+cd FPLQuant
+cp .env.example .env
+```
+
+Edit `.env` (install an editor first if needed — `sudo apt install -y nano`
+— minimized Ubuntu images often don't have one; or just use `sed`) and
+uncomment `FPLQUANT_CORS_ALLOWED_ORIGINS`, which already defaults to the
+Pages origin:
+
+```bash
+sed -i 's/^# *FPLQUANT_CORS_ALLOWED_ORIGINS=/FPLQUANT_CORS_ALLOWED_ORIGINS=/' .env
+```
+
+Then:
+
+```bash
+docker compose up -d --build
+docker compose exec api uv run alembic upgrade head
+docker compose exec api uv run fplquant-ingest
+curl http://localhost:8000/health   # {"status":"ok"}
+```
+
+## 3. HTTPS via DuckDNS + Caddy
+
+1. At [duckdns.org](https://www.duckdns.org), sign in and add a subdomain
+   (e.g. `fplquant` → `fplquant.duckdns.org`). **The IP field defaults to
+   whatever machine is currently viewing the page — override it to the
+   VM's public IP.** Confirm it resolves: `nslookup fplquant.duckdns.org`.
+2. Install Caddy on the VM:
+   ```bash
+   sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+   sudo apt update && sudo apt install -y caddy
+   ```
+3. Configure it:
+   ```bash
+   sudo tee /etc/caddy/Caddyfile > /dev/null <<'EOF'
+   fplquant.duckdns.org {
+       reverse_proxy localhost:8000
+   }
+   EOF
+   sudo systemctl reload caddy
+   ```
+   Caddy requests and auto-renews a Let's Encrypt cert for the hostname on
+   first request — no separate certbot step. Verify:
+   ```bash
+   curl https://fplquant.duckdns.org/health   # {"status":"ok"}
+   ```
+
+If the VM's IP ever changes (instance recreated, etc.), update the IP on
+the DuckDNS subdomain's page — the hostname itself doesn't need to change,
+so `frontend/config.js` and any bookmarks stay valid.
+
+**Optional hardening, once Caddy is confirmed working:** port 8000 was
+opened directly for testing before Caddy was in place. It can be closed
+again in the Security List/NSG/iptables (reversing the ingress rules added
+for it) since all real traffic now goes through Caddy on 443 — nothing
+outside the VM needs to reach 8000 directly anymore.
+
+## 4. Point the frontend at it
+
+`frontend/config.js` auto-detects: same-origin on localhost, otherwise
+`https://fplquant.duckdns.org`. Nothing to hand-edit for a normal deploy.
+
+Commit and push — `.github/workflows/pages.yml` redeploys the Pages site
+automatically on any push touching `frontend/`.
+
+## 5. Redeploying after changes (CD)
+
+`.github/workflows/deploy.yml` SSHes into the VM, pulls, rebuilds the
+container (which runs migrations as part of its own startup command), and
+**waits up to 60s for `/health` to actually respond** before reporting
+success — it dumps the API's logs and fails loudly if the container doesn't
+come up in time, rather than declaring victory just because `docker compose
+up -d` returned.
+
+Manually triggered (`workflow_dispatch`), not on every push, so a deploy is
+always a deliberate action. Needs these repo secrets set first
+(Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+|---|---|
+| `DEPLOY_HOST` | `fplquant.duckdns.org` (or the VM's IP) |
+| `DEPLOY_USER` | `ubuntu` |
+| `DEPLOY_SSH_KEY` | the private key matching the public key added to the instance |
+
+Then: Actions tab → "Deploy backend" → Run workflow.
+
+> **Lesson learned:** an earlier version of this workflow *also* ran
+> `docker compose exec -T api uv run alembic upgrade head` as a separate
+> step right after `docker compose up -d --build` — redundant, since the
+> container's own startup command (`docker-compose.yml`) already runs
+> migrations before starting uvicorn. The two `alembic upgrade head`
+> invocations raced over the SQLite file lock, occasionally 502'ing the API
+> for a few minutes after a real deploy. Removed the redundant step and
+> added the health-check wait described above.
+
+## Scheduled data ingest on the server
+
+The GitHub Actions ingest workflows (`.github/workflows/ingest*.yml`) run in
+CI and upload the resulting SQLite DB as a build artifact — that's a
+separate, CI-only DB snapshot (useful for local dev/testing), and it doesn't
+touch the deployed server. **The live server keeps itself fresh via cron**,
+running the same CLI commands directly against the running containers:
+
+`scripts/cron_ingest.sh` and `scripts/cron_ingest_injuries.sh` wrap
+`docker compose exec -T api uv run fplquant-ingest[-injuries]` (`-T` disables
+TTY allocation, needed since cron has no terminal). Set up on the VM:
+
+```bash
+cd ~/FPLQuant && git pull   # pick up the scripts if they weren't there at clone time
+```
+
+The minimized Ubuntu image doesn't ship `cron` (same story as `nano`
+earlier — install it first):
+
+```bash
+sudo apt update && sudo apt install -y cron
+sudo systemctl enable --now cron
+```
+
+`crontab -e` needs an interactive editor, which this image also lacks by
+default — set the crontab non-interactively instead:
+
+```bash
+crontab -l 2>/dev/null > /tmp/mycron || true
+cat >> /tmp/mycron <<'EOF'
+0 3 * * *   /home/ubuntu/FPLQuant/scripts/cron_ingest.sh >> /home/ubuntu/ingest.log 2>&1
+0 4 * * 0   /home/ubuntu/FPLQuant/scripts/cron_ingest_injuries.sh >> /home/ubuntu/ingest_injuries.log 2>&1
+EOF
+crontab /tmp/mycron
+crontab -l   # confirm both lines are there
+```
+
+(Adjust the path if the repo isn't cloned to `/home/ubuntu/FPLQuant`. The
+times match the CI ingest workflows' own cadence — daily FPL data, weekly
+injury scrape since that's rate-limited scraping over the full player pool.)
+
+Verify before waiting for the schedule — run a script directly and check
+its exit code:
+
+```bash
+~/FPLQuant/scripts/cron_ingest.sh; echo "exit code: $?"
+```
+
+## Oracle Always Free: the idle-reclaim gotcha
+
+Oracle reclaims Always Free compute instances that sit idle (CPU, network,
+and — for A1/ARM shapes only — memory all under 20% utilization) for a full
+7 days straight. For a low-traffic personal project this is a real risk,
+not theoretical.
+
+**Mitigation: `.github/workflows/keepalive.yml`**, a GitHub Actions
+scheduled workflow that pings `/health` every 15 minutes. Kept in-repo
+rather than a third-party uptime monitor (e.g. UptimeRobot) so there's no
+extra account to manage — public repos get unlimited free Actions minutes,
+so cost isn't a concern. Failures are non-fatal by design (`|| echo ...`) —
+it's a keep-alive ping, not an uptime monitor; a brief outage during a
+redeploy shouldn't spam notification emails.
